@@ -1,46 +1,123 @@
-
-name: Build DetailCam A52s
+name: DetailCam A52s - Verbose Android Build
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [main, master]
 
 permissions:
   contents: read
 
 jobs:
   build:
+    name: Build debug APK (full logs)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Check out workflow repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: android-actions/setup-android@v3
+      - name: Locate Android SDK
+        shell: bash
+        run: |
+          set -euxo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
+          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
+            echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+          elif [ -x "$SDK/tools/bin/sdkmanager" ]; then
+            echo "$SDK/tools/bin" >> "$GITHUB_PATH"
+          else
+            echo "ERROR: sdkmanager was not found in the runner Android SDK."
+            find /usr/local/lib/android /opt -type f -name sdkmanager -print 2>/dev/null || true
+            exit 1
+          fi
+          echo "Android SDK directory: $SDK"
+          ls -la "$SDK"
 
-      - name: Install Android SDK
-        run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - name: Install required Android SDK packages (visible output)
+        shell: bash
+        run: |
+          set -euxo pipefail
+          command -v sdkmanager
+          sdkmanager --version
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          yes | sdkmanager --licenses
 
-      - name: Install Gradle
+      - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Extract project
-        run: unzip -q DetailCamA52s-GitHub-Actions.zip
+      - name: Show toolchain versions
+        shell: bash
+        run: |
+          set -euxo pipefail
+          java -version
+          gradle --version
+          sdkmanager --list_installed
 
-      - name: Compile APK
-        working-directory: DetailCamA52s
-        run: gradle --no-daemon clean assembleDebug
+      - name: Extract uploaded project ZIP
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test -f DetailCamA52s-GitHub-Actions.zip
+          unzip -v
+          unzip -o DetailCamA52s-GitHub-Actions.zip -d "$GITHUB_WORKSPACE/project-unpacked"
+          find "$GITHUB_WORKSPACE/project-unpacked" -maxdepth 5 -type f -print
+          test -f "$GITHUB_WORKSPACE/project-unpacked/DetailCamA52s/app/build.gradle"
 
-      - name: Upload APK
+      - name: Build debug APK with complete Gradle output
+        shell: bash
+        run: |
+          set -euxo pipefail
+          cd "$GITHUB_WORKSPACE/project-unpacked/DetailCamA52s"
+          gradle --no-daemon --console=plain --info --stacktrace clean assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+
+      - name: Verify APK and print build output
+        if: always()
+        shell: bash
+        run: |
+          set -euxo pipefail
+          APK="$GITHUB_WORKSPACE/project-unpacked/DetailCamA52s/app/build/outputs/apk/debug/app-debug.apk"
+          if [ -f "$APK" ]; then
+            ls -lh "$APK"
+            sha256sum "$APK"
+          else
+            echo "APK not found. The build may have failed; inspect the full Gradle log."
+          fi
+          if [ -f "$GITHUB_WORKSPACE/gradle-build.log" ]; then
+            echo "===== LAST 250 LINES OF GRADLE BUILD LOG ====="
+            tail -n 250 "$GITHUB_WORKSPACE/gradle-build.log"
+          fi
+
+      - name: Upload debug APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: DetailCamA52s-debug-apk
-          path: DetailCamA52s/app/build/outputs/apk/debug/app-debug.apk
+          path: project-unpacked/DetailCamA52s/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload full build logs (also on failure)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DetailCamA52s-build-logs
+          path: |
+            gradle-build.log
+            project-unpacked/DetailCamA52s/build/reports/**
+            project-unpacked/DetailCamA52s/app/build/reports/**
+          if-no-files-found: warn
+          retention-days: 14
           
