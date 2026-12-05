@@ -1,0 +1,15 @@
+      - name: Copy APK into artifacts folder
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Project directory: $PROJECT_DIR"
+
+          APK_DIR="$PROJECT_DIR/app/build/outputs/apk"
+
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+
+          find "$APK_DIR" -type f -name "*.apk" -print -exec cp {} "$GITHUB_WORKSPACE/artifacts/" \;
+
+          echo "APKs copied to:"
+          ls -lah "$GITHUB_WORKSPACE/artifacts"
