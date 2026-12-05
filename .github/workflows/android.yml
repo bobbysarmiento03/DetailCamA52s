@@ -51,7 +51,17 @@ jobs:
           command -v sdkmanager
           sdkmanager --version
           sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          # Accept licenses without letting the "yes" process's expected
+          # SIGPIPE make the whole step fail after sdkmanager exits.
+          set +e
           yes | sdkmanager --licenses
+          sdk_status=${PIPESTATUS[1]}
+          set -e
+          if [ "$sdk_status" -ne 0 ]; then
+            echo "ERROR: sdkmanager --licenses failed with exit code $sdk_status"
+            exit "$sdk_status"
+          fi
+          echo "Android SDK licenses accepted successfully."
 
       - name: Set up Gradle 8.9
         uses: gradle/actions/setup-gradle@v4
