@@ -1,213 +1,176 @@
-name: DetailCam A52s - Build (all archive formats)
+
+name: Build DetailCam A52s
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Build debug APK (full logs)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
-      - name: Check out repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 17
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Locate Android SDK
-        shell: bash
-        run: |
-          set -euxo pipefail
-          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
-          echo "$SDK/platform-tools" >> "$GITHUB_PATH"
-          if [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ]; then
-            echo "$SDK/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          elif [ -x "$SDK/tools/bin/sdkmanager" ]; then
-            echo "$SDK/tools/bin" >> "$GITHUB_PATH"
-          else
-            echo "ERROR: sdkmanager not found under $SDK"
-            find /usr/local/lib/android /opt -type f -name sdkmanager -print 2>/dev/null || true
-            exit 1
-          fi
-          echo "Android SDK: $SDK"
-          ls -la "$SDK"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Install Android SDK packages
-        shell: bash
         run: |
-          set -euxo pipefail
-          sdkmanager --version
-          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-          set +e
-          yes | sdkmanager --licenses
-          sdk_status=${PIPESTATUS[1]}
-          set -e
-          if [ "$sdk_status" -ne 0 ]; then
-            echo "ERROR: sdkmanager --licenses failed: $sdk_status"
-            exit "$sdk_status"
-          fi
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0"
 
-      - name: Install archive extractors
-        shell: bash
+      - name: Install archive tools
         run: |
-          set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y p7zip-full unrar-free
+          sudo apt-get install -y unzip p7zip-full unrar-free
 
-      - name: Set up Gradle 8.9
+      - name: Find and extract compressed project archives
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/extracted"
+
+          while IFS= read -r -d '' archive; do
+            echo "Found archive: $archive"
+
+            name=$(basename "$archive")
+            dest="$RUNNER_TEMP/extracted/${name%.*}"
+            mkdir -p "$dest"
+
+            case "$archive" in
+              *.zip|*.ZIP)
+                unzip -o -q "$archive" -d "$dest"
+                ;;
+              *.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz)
+                tar -xf "$archive" -C "$dest"
+                ;;
+              *.7z|*.7Z|*.rar|*.RAR)
+                7z x "$archive" "-o$dest" -y
+                ;;
+              *)
+                echo "Skipping unsupported archive: $archive"
+                ;;
+            esac
+          done < <(
+            find "$GITHUB_WORKSPACE" \
+              -type d -name .git -prune -o \
+              -type f \( \
+                -iname '*.zip' -o \
+                -iname '*.tar' -o \
+                -iname '*.tar.gz' -o \
+                -iname '*.tgz' -o \
+                -iname '*.tar.bz2' -o \
+                -iname '*.tbz2' -o \
+                -iname '*.tar.xz' -o \
+                -iname '*.txz' -o \
+                -iname '*.7z' -o \
+                -iname '*.rar' \
+              \) -print0
+          )
+
+      - name: Locate Android project
+        shell: bash
+        run: |
+          PROJECT_DIR=$(python3 - <<'PY'
+          import os
+
+          roots = [
+              os.environ["GITHUB_WORKSPACE"],
+              os.path.join(os.environ["RUNNER_TEMP"], "extracted")
+          ]
+
+          for root in roots:
+              for current, dirs, files in os.walk(root):
+                  dirs[:] = [
+                      d for d in dirs
+                      if d not in (".git", ".gradle", "build")
+                  ]
+
+                  has_settings = (
+                      "settings.gradle" in files or
+                      "settings.gradle.kts" in files
+                  )
+
+                  app_dir = os.path.join(current, "app")
+                  app_files = (
+                      os.listdir(app_dir)
+                      if os.path.isdir(app_dir) else []
+                  )
+
+                  has_app_gradle = (
+                      "build.gradle" in app_files or
+                      "build.gradle.kts" in app_files
+                  )
+
+                  if has_settings and has_app_gradle:
+                      print(current)
+                      raise SystemExit(0)
+
+          raise SystemExit("ERROR: Android Gradle project not found!")
+          PY
+          )
+
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project found: $PROJECT_DIR"
+
+      - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Show toolchain versions
+      - name: Build debug APK
         shell: bash
         run: |
-          set -euxo pipefail
-          java -version
-          gradle --version
-          sdkmanager --list_installed
-          7z
-          tar --version
+          cd "$PROJECT_DIR"
 
-      - name: Find and extract any supported compressed archive
-        id: project
-        shell: bash
-        run: |
-          set -euxo pipefail
-
-          ROOT="$GITHUB_WORKSPACE"
-          EXTRACT_ROOT="$RUNNER_TEMP/detailcam-extracted"
-          mkdir -p "$EXTRACT_ROOT"
-
-          echo "===== FILES IN REPOSITORY ====="
-          find "$ROOT" -type f -not -path '*/.git/*' -print | sort
-
-          # Search recursively for common archive/compression extensions.
-          mapfile -d '' ARCHIVES < <(
-            find "$ROOT" -type f -not -path '*/.git/*' \
-              -iregex '.*\.\(zip\|7z\|rar\|tar\|tgz\|tar\.gz\|tar\.bz2\|tbz2\|tbz\|tar\.xz\|txz\|gz\|bz2\|xz\|zst\)' \
-              -print0 | sort -z
-          )
-
-          echo "===== COMPRESSED FILES FOUND: ${#ARCHIVES[@]} ====="
-          if [ "${#ARCHIVES[@]}" -eq 0 ]; then
-            echo "No compressed archives found in the repository."
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon --console=plain clean assembleDebug
           else
-            printf 'FOUND: %s\n' "${ARCHIVES[@]}"
+            gradle --no-daemon --console=plain clean assembleDebug
           fi
 
-          INDEX=0
-          for ARCHIVE in "${ARCHIVES[@]}"; do
-            INDEX=$((INDEX + 1))
-            DEST="$EXTRACT_ROOT/archive-$INDEX"
-            mkdir -p "$DEST"
-            echo "===== EXTRACTING: $ARCHIVE ====="
-            echo "Destination: $DEST"
+      - name: Copy APK into artifacts folder
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
 
-            if ! 7z x -y "-o$DEST" "$ARCHIVE"; then
-              echo "7z extraction failed; trying tar/unzip fallback."
-              case "$ARCHIVE" in
-                *.zip)
-                  unzip -o "$ARCHIVE" -d "$DEST"
-                  ;;
-                *.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz|*.tbz2|*.tar.xz|*.txz|*.tar.zst)
-                  tar -xf "$ARCHIVE" -C "$DEST"
-                  ;;
-                *)
-                  echo "Could not extract $ARCHIVE; continuing to next archive."
-                  continue
-                  ;;
-              esac
-            fi
+          APK=$(find "$PROJECT_DIR/app/build/outputs/apk" \
+            -type f -name '*-debug.apk' | head -n 1)
 
-            echo "===== EXTRACTED CONTENTS ====="
-            find "$DEST" -maxdepth 8 -type f -print | sort
-
-            APP_GRADLE="$(find "$DEST" -type f -path '*/app/build.gradle' -print -quit)"
-            if [ -n "$APP_GRADLE" ]; then
-              CANDIDATE_ROOT="$(dirname "$(dirname "$APP_GRADLE")")"
-              if [ -f "$CANDIDATE_ROOT/settings.gradle" ] || [ -f "$CANDIDATE_ROOT/settings.gradle.kts" ]; then
-                PROJECT_DIR="$CANDIDATE_ROOT"
-                echo "Android project found in archive: $ARCHIVE"
-                break
-              fi
-            fi
-          done
-
-          # Also accept an already-extracted project committed to the repository.
-          if [ -z "${PROJECT_DIR:-}" ]; then
-            echo "No archive contained the Android project; checking repository files directly."
-            APP_GRADLE="$(find "$ROOT" -type f -path '*/app/build.gradle' -not -path '*/.git/*' -print -quit)"
-            if [ -n "$APP_GRADLE" ]; then
-              CANDIDATE_ROOT="$(dirname "$(dirname "$APP_GRADLE")")"
-              if [ -f "$CANDIDATE_ROOT/settings.gradle" ] || [ -f "$CANDIDATE_ROOT/settings.gradle.kts" ]; then
-                PROJECT_DIR="$CANDIDATE_ROOT"
-              fi
-            fi
-          fi
-
-          if [ -z "${PROJECT_DIR:-}" ]; then
-            echo "ERROR: No Android Gradle project was found in any extracted archive or repository folder."
-            echo "Expected app/build.gradle plus settings.gradle (or settings.gradle.kts)."
+          if [ -z "$APK" ]; then
+            echo "ERROR: No debug APK was generated!"
+            find "$PROJECT_DIR/app/build/outputs" -type f || true
             exit 1
           fi
 
-          echo "===== SELECTED PROJECT ====="
-          echo "$PROJECT_DIR"
-          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          cp "$APK" \
+            "$GITHUB_WORKSPACE/artifacts/DetailCam-A52s-merged.apk"
 
-      - name: Build debug APK (full Gradle logs)
-        shell: bash
-        run: |
-          set -euxo pipefail
-          cd "$PROJECT_DIR"
-          gradle --no-daemon --console=plain --info --stacktrace clean assembleDebug 2>&1 | tee "$GITHUB_WORKSPACE/gradle-build.log"
+          echo "APK copied successfully:"
+          ls -lh "$GITHUB_WORKSPACE/artifacts/"
 
-      - name: Verify APK and print build output
-        if: always()
-        shell: bash
-        run: |
-          set -euxo pipefail
-          if [ -n "${PROJECT_DIR:-}" ]; then
-            find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/*/*.apk' -print -exec ls -lh {} \;
-          else
-            echo "PROJECT_DIR was not set because project discovery failed."
-          fi
-          if [ -f "$GITHUB_WORKSPACE/gradle-build.log" ]; then
-            echo "===== LAST 300 LINES OF GRADLE LOG ====="
-            tail -n 300 "$GITHUB_WORKSPACE/gradle-build.log"
-          fi
-
-      - name: Upload debug APK
-        if: success()
+      - name: Upload APK to GitHub Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: DetailCamA52s-debug-apk
-          path: '**/app/build/outputs/apk/debug/*.apk'
+          name: DetailCam-A52s-APK
+          path: artifacts/DetailCam-A52s-merged.apk
           if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload full build logs (even on failure)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: DetailCamA52s-build-logs
-          path: |
-            gradle-build.log
-            **/build/reports/**
-          if-no-files-found: warn
           retention-days: 14
           
