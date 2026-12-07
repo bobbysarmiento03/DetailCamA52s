@@ -16,78 +16,134 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
 
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java
+      - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
 
-      - name: Install Android SDK packages
-        run: |
-          sdkmanager --install \
-            "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
-
-      - name: Install archive tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y unzip p7zip-full unrar-free
-
-      - name: Find and extract compressed project archives
+      - name: Build APK and collect diagnostics
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/extracted"
+          mkdir -p "$GITHUB_WORKSPACE/artifacts"
 
-          while IFS= read -r -d '' archive; do
-            echo "Found archive: $archive"
+          set -o pipefail
 
-            name=$(basename "$archive")
-            dest="$RUNNER_TEMP/extracted/${name%.*}"
-            mkdir -p "$dest"
+          {
+            set -Eeuo pipefail
 
-            case "$archive" in
-              *.zip|*.ZIP)
-                unzip -o -q "$archive" -d "$dest"
-                ;;
-              *.tar|*.tar.gz|*.tgz|*.tar.bz2|*.tbz2|*.tar.xz|*.txz)
-                tar -xf "$archive" -C "$dest"
-                ;;
-              *.7z|*.7Z|*.rar|*.RAR)
-                7z x "$archive" "-o$dest" -y
-                ;;
-              *)
-                echo "Skipping unsupported archive: $archive"
-                ;;
-            esac
-          done < <(
-            find "$GITHUB_WORKSPACE" \
-              -type d -name .git -prune -o \
-              -type f \( \
-                -iname '*.zip' -o \
-                -iname '*.tar' -o \
-                -iname '*.tar.gz' -o \
-                -iname '*.tgz' -o \
-                -iname '*.tar.bz2' -o \
-                -iname '*.tbz2' -o \
-                -iname '*.tar.xz' -o \
-                -iname '*.txz' -o \
-                -iname '*.7z' -o \
-                -iname '*.rar' \
-              \) -print0
-          )
+            trap 'echo "BUILD FAILED at line $LINENO (exit code $?)"' ERR
 
-      - name: Locate Android project
-        shell: bash
-        run: |
-          PROJECT_DIR=$(python3 - <<'PY'
+            echo "========== SYSTEM INFORMATION =========="
+            date -u
+            java -version
+            echo "ANDROID_HOME=$ANDROID_HOME"
+
+            echo "========== FIND ANDROID SDK =========="
+
+            if [ ! -d "$ANDROID_HOME" ]; then
+              echo "Default SDK path missing. Searching..."
+              ANDROID_HOME=$(find /usr/local/lib/android -type d -name sdk | head -n 1)
+              if [ -z "$ANDROID_HOME" ]; then
+                echo "ERROR: Android SDK not found"
+                exit 1
+              fi
+              export ANDROID_HOME
+              export ANDROID_SDK_ROOT="$ANDROID_HOME"
+            fi
+
+            SDKMANAGER=$(find "$ANDROID_HOME" -type f -name sdkmanager | head -n 1)
+
+            if [ -z "$SDKMANAGER" ]; then
+              echo "ERROR: sdkmanager not found"
+              find "$ANDROID_HOME" -maxdepth 5 -type f | head -n 100
+              exit 1
+            fi
+
+            echo "Using: $SDKMANAGER"
+            "$SDKMANAGER" --version
+
+            echo "========== ACCEPT SDK LICENSES =========="
+
+            set +o pipefail
+            yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
+            set -o pipefail
+
+            echo "========== INSTALL SDK PACKAGES =========="
+
+            "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+              "platform-tools" \
+              "platforms;android-35" \
+              "build-tools;35.0.0"
+
+            echo "========== INSTALL ARCHIVE TOOLS =========="
+
+            sudo apt-get update
+            sudo apt-get install -y unzip p7zip-full
+
+            echo "========== EXTRACT PROJECT ARCHIVES =========="
+
+            mkdir -p "$RUNNER_TEMP/extracted"
+
+            while IFS= read -r -d '' archive; do
+              name=$(basename "$archive")
+              dest="$RUNNER_TEMP/extracted/${name%.*}"
+
+              echo "Extracting: $archive"
+              mkdir -p "$dest"
+
+              case "$archive" in
+                *.zip|*.ZIP)
+                  unzip -o -q "$archive" -d "$dest"
+                  ;;
+                *.tar.gz|*.tgz)
+                  tar -xzf "$archive" -C "$dest"
+                  ;;
+                *.tar.bz2|*.tbz2)
+                  tar -xjf "$archive" -C "$dest"
+                  ;;
+                *.tar.xz|*.txz)
+                  tar -xJf "$archive" -C "$dest"
+                  ;;
+                *.tar)
+                  tar -xf "$archive" -C "$dest"
+                  ;;
+                *.7z|*.7Z)
+                  7z x "$archive" "-o$dest" -y
+                  ;;
+              esac
+            done < <(
+              find "$GITHUB_WORKSPACE" \
+                -type d -name .git -prune -o \
+                -type f \( \
+                  -iname '*.zip' -o \
+                  -iname '*.tar' -o \
+                  -iname '*.tar.gz' -o \
+                  -iname '*.tgz' -o \
+                  -iname '*.tar.bz2' -o \
+                  -iname '*.tbz2' -o \
+                  -iname '*.tar.xz' -o \
+                  -iname '*.txz' -o \
+                  -iname '*.7z' \
+                \) -print0
+            )
+
+            echo "========== LOCATE ANDROID PROJECT =========="
+
+            PROJECT_DIR=$(python3 - <<'PY'
           import os
 
           roots = [
@@ -102,75 +158,67 @@ jobs:
                       if d not in (".git", ".gradle", "build")
                   ]
 
-                  has_settings = (
+                  if not (
                       "settings.gradle" in files or
                       "settings.gradle.kts" in files
-                  )
+                  ):
+                      continue
 
-                  app_dir = os.path.join(current, "app")
-                  app_files = (
-                      os.listdir(app_dir)
-                      if os.path.isdir(app_dir) else []
-                  )
+                  app = os.path.join(current, "app")
+                  if not os.path.isdir(app):
+                      continue
 
-                  has_app_gradle = (
+                  app_files = os.listdir(app)
+                  if (
                       "build.gradle" in app_files or
                       "build.gradle.kts" in app_files
-                  )
-
-                  if has_settings and has_app_gradle:
+                  ):
                       print(current)
                       raise SystemExit(0)
 
-          raise SystemExit("ERROR: Android Gradle project not found!")
+          raise SystemExit("ERROR: Android project not found")
           PY
-          )
+            )
 
-          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
-          echo "Project found: $PROJECT_DIR"
+            echo "Project directory: $PROJECT_DIR"
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
+            echo "========== BUILD DEBUG APK =========="
 
-      - name: Build debug APK
-        shell: bash
-        run: |
-          cd "$PROJECT_DIR"
+            cd "$PROJECT_DIR"
 
-          if [ -f ./gradlew ]; then
-            chmod +x ./gradlew
-            ./gradlew --no-daemon --console=plain clean assembleDebug
-          else
-            gradle --no-daemon --console=plain clean assembleDebug
-          fi
+            if [ -f gradlew ]; then
+              chmod +x gradlew
+              ./gradlew --no-daemon --stacktrace --info clean assembleDebug
+            else
+              gradle --no-daemon --stacktrace --info clean assembleDebug
+            fi
 
-      - name: Copy APK into artifacts folder
-        shell: bash
-        run: |
-          mkdir -p "$GITHUB_WORKSPACE/artifacts"
+            echo "========== FIND GENERATED APK =========="
 
-          APK=$(find "$PROJECT_DIR/app/build/outputs/apk" \
-            -type f -name '*-debug.apk' | head -n 1)
+            APK=$(find "$PROJECT_DIR/app/build/outputs/apk" \
+              -type f -name '*.apk' | head -n 1)
 
-          if [ -z "$APK" ]; then
-            echo "ERROR: No debug APK was generated!"
-            find "$PROJECT_DIR/app/build/outputs" -type f || true
-            exit 1
-          fi
+            if [ -z "$APK" ]; then
+              echo "ERROR: APK was not generated"
+              find "$PROJECT_DIR/app/build/outputs" -type f || true
+              exit 1
+            fi
 
-          cp "$APK" \
-            "$GITHUB_WORKSPACE/artifacts/DetailCam-A52s-merged.apk"
+            cp "$APK" \
+              "$GITHUB_WORKSPACE/artifacts/DetailCam-A52s-merged.apk"
 
-          echo "APK copied successfully:"
-          ls -lh "$GITHUB_WORKSPACE/artifacts/"
+            echo "========== BUILD SUCCESS =========="
+            ls -lh "$GITHUB_WORKSPACE/artifacts/"
 
-      - name: Upload APK to GitHub Artifacts
+          } 2>&1 | tee "$GITHUB_WORKSPACE/artifacts/build.log"
+
+      - name: Upload APK and build logs
         uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: DetailCam-A52s-APK
-          path: artifacts/DetailCam-A52s-merged.apk
-          if-no-files-found: error
+          name: DetailCam-A52s-Build-Results
+          path: |
+            artifacts/DetailCam-A52s-merged.apk
+            artifacts/build.log
+          if-no-files-found: warn
           retention-days: 14
-          
